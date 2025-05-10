@@ -1,0 +1,10 @@
+{
+  "agencies": [
+    {
+      "agency_key": "SarkShipping",
+      "path": "out",
+      "exclude": [
+      ]
+    }
+  ]
+}
