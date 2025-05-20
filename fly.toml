@@ -7,11 +7,6 @@ app = 'sarkshippinggtfs'
 primary_region = 'arn'
 
 [build]
-  builder = 'paketobuildpacks/builder-jammy-tiny'
-  buildpacks = ['gcr.io/paketo-buildpacks/go']
-
-  [build.args]
-    BP_GO_BUILD_FLAGS = '-ldflags "-s -w"'
 
 [http_service]
   internal_port = 8080
