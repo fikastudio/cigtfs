@@ -49,12 +49,31 @@ func generate(tmpDir string) {
 		panic(err)
 	}
 
+	futureSchedules := removeExpired(schedules.Schedules)
+
 	writeAgency(tmpDir)
 	writeStops(tmpDir)
 	writeRoutes(tmpDir)
-	writeCalendar(tmpDir, schedules.Schedules)
-	writeTripsAndStopTimes(tmpDir, schedules.Schedules)
-	writeFeedInfo(tmpDir, schedules.FeedVersion, schedules.Schedules)
+	writeCalendar(tmpDir, futureSchedules)
+	writeTripsAndStopTimes(tmpDir, futureSchedules)
+	writeFeedInfo(tmpDir, schedules.FeedVersion, futureSchedules)
+}
+
+func removeExpired(schedules []Schedule) []Schedule {
+	newSch := []Schedule{}
+
+	for _, sch := range schedules {
+		ed, _ := time.Parse("2006-01-02", sch.EndDate)
+
+		if ed.Before(time.Now()) {
+			fmt.Println("skipping schedule", sch.StartDate, sch.EndDate, "expired")
+			continue
+		}
+
+		newSch = append(newSch, sch)
+	}
+
+	return newSch
 }
 
 func writeFeedInfo(dir string, feedVersion string, schedules []Schedule) {
