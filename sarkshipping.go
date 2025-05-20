@@ -3,340 +3,260 @@ package main
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/sha1"
+	"embed"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"os"
+	"path"
+	"strconv"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/go-chi/httplog/v2"
 )
 
-const agencyID = "SarkShipping"
-const DateFormat = "20060102"
+//go:embed schedules.json
+var schedules embed.FS
 
-var london *time.Location
+type ScheduleWrapper struct {
+	FeedVersion string     `json:"feedVersion"`
+	Schedules   []Schedule `json:"schedules"`
+}
 
-func init() {
-	var err error
-	london, err = time.LoadLocation("Europe/London")
+type Schedule struct {
+	StartDate      string              `json:"startDate"`
+	EndDate        string              `json:"endDate"`
+	DepartGuernsey map[string][]string `json:"departGuernsey"`
+	DepartSark     map[string][]string `json:"departSark"`
+}
+
+func generate(tmpDir string) {
+	// Load JSON
+	file, err := schedules.Open("schedules.json")
 	if err != nil {
 		panic(err)
 	}
-}
+	defer file.Close()
 
-func writeCSV(zw *zip.Writer, filename string, records [][]string) error {
-	w, err := zw.Create(filename)
+	var schedules ScheduleWrapper
+	err = json.NewDecoder(file).Decode(&schedules)
 	if err != nil {
-		return err
+		panic(err)
 	}
 
-	wr := csv.NewWriter(w)
-	wr.WriteAll(records)
-	wr.Flush()
-	return nil
+	writeAgency(tmpDir)
+	writeStops(tmpDir)
+	writeRoutes(tmpDir)
+	writeCalendar(tmpDir, schedules.Schedules)
+	writeTripsAndStopTimes(tmpDir, schedules.Schedules)
+	writeFeedInfo(tmpDir, schedules.FeedVersion, schedules.Schedules)
 }
 
-func feedinfo(zw *zip.Writer, startDate, endDate time.Time, version string) error {
-	return writeCSV(zw, "feed_info.txt", [][]string{
+func writeFeedInfo(dir string, feedVersion string, schedules []Schedule) {
+	var startDate, endDate time.Time
+
+	for _, sch := range schedules {
+		sd, _ := time.Parse("2006-01-02", sch.StartDate)
+		ed, _ := time.Parse("2006-01-02", sch.EndDate)
+
+		if startDate.IsZero() || sd.Before(startDate) {
+			startDate = sd
+		}
+
+		if endDate.IsZero() || ed.After(endDate) {
+			endDate = ed
+		}
+	}
+
+	writeCSV(dir, "feed_info.txt", [][]string{
 		{"feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_start_date", "feed_end_date", "feed_version", "feed_contact_email"},
-		{"Byron Williams", "https://www.112percent.com", "en", startDate.Format(DateFormat), endDate.Format(DateFormat), version, "byron@112percent.com"},
+		{"Byron Williams", "https://www.112percent.com", "en", startDate.Format("20060102"), endDate.Format("20060102"), feedVersion, "byron@112percent.com"},
 	})
 }
 
-func agency(zw *zip.Writer) error {
-	return writeCSV(zw, "agency.txt", [][]string{
+func writeAgency(dir string) {
+	writeCSV(dir, "agency.txt", [][]string{
 		{"agency_id", "agency_name", "agency_url", "agency_timezone", "agency_phone", "agency_lang"},
-		{agencyID, "SarkShipping", "https://www.sarkshipping.gg", "Europe/London", "+441481724059", "en"},
+		{"SarkShipping", "SarkShipping", "https://www.sarkshipping.gg", "Europe/London", "+441481724059", "en"},
 	})
 }
 
-func stops(zw *zip.Writer) error {
-	return writeCSV(zw, "stops.txt", [][]string{
+func writeStops(dir string) {
+	writeCSV(dir, "stops.txt", [][]string{
 		{"stop_id", "level_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station"},
 		{"GY", "", "St. Peter Port", "49.457736583848146", "-2.5307092586006457", "0", ""},
 		{"SA", "", "Maseline Harbour", "49.4320675", "-2.342715", "0", ""},
 	})
 }
 
-type RouteID string
-
-const GYSA = "GYSA"
-const SAGY = "SAGY"
-
-func routes(zw *zip.Writer) error {
-	return writeCSV(zw, "routes.txt", [][]string{
-		{"route_id", "route_short_name", "route_long_name", "route_desc", "route_type", "agency_id"},
-		{GYSA, "To Sark", "Guernsey to Sark", "", "4", "SarkShipping"},
-		{SAGY, "To Guernsey", "Sark to Guernsey", "", "4", "SarkShipping"},
+func writeRoutes(dir string) {
+	writeCSV(dir, "routes.txt", [][]string{
+		{"route_id", "agency_id", "route_short_name", "route_long_name", "route_type"},
+		{"1", "SarkShipping", "SS1", "Guernsey to Sark Ferry", "4"},
 	})
 }
 
-func trips(t *Timetable) [][]string {
-	rows := [][]string{}
-
-	for _, s := range t.services {
-		rows = append(rows, s.ToTrip())
+func writeCalendar(dir string, schedules []Schedule) {
+	records := [][]string{
+		{"service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "start_date", "end_date"},
 	}
-
-	return rows
+	for i, s := range schedules {
+		records = append(records, []string{
+			"service" + strconv.Itoa(i+1),
+			"1", "1", "1", "1", "1", "1", "1", // assuming daily service
+			formatDate(s.StartDate),
+			formatDate(s.EndDate),
+		})
+	}
+	writeCSV(dir, "calendar.txt", records)
 }
 
-func calendar(t *Timetable) [][]string {
-	rows := [][]string{}
-
-	for _, s := range t.services {
-		rows = append(rows, s.ToService())
+func writeTripsAndStopTimes(dir string, schedules []Schedule) {
+	trips := [][]string{
+		{"route_id", "service_id", "trip_id", "bikes_allowed"},
+	}
+	stopTimes := [][]string{
+		{"trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"},
 	}
 
-	return rows
-}
+	tripCounter := 1
+	for i, s := range schedules {
+		serviceID := "service" + strconv.Itoa(i+1)
 
-func exceptions(t *Timetable) [][]string {
-	rows := [][]string{}
-
-	for _, expt := range t.Exceptions {
-		for _, svc := range t.services {
-			rows = append(rows, []string{
-				svc.ID(), expt.Format(DateFormat), "2",
-			})
-
+		for _, times := range s.DepartGuernsey {
+			for _, t := range times {
+				tripID := "trip" + strconv.Itoa(tripCounter)
+				trips = append(trips, []string{"1", serviceID, tripID, "2"})
+				stopTimes = append(stopTimes, []string{tripID, t + ":00", t + ":00", "GY", "1"})
+				// Assume ~55 minutes crossing time
+				stopTimes = append(stopTimes, []string{tripID, addMinutes(t, 55) + ":00", addMinutes(t, 55) + ":00", "SA", "2"})
+				tripCounter++
+			}
+		}
+		for _, times := range s.DepartSark {
+			for _, t := range times {
+				tripID := "trip" + strconv.Itoa(tripCounter)
+				trips = append(trips, []string{"1", serviceID, tripID, "2"})
+				stopTimes = append(stopTimes, []string{tripID, t + ":00", t + ":00", "SA", "1"})
+				stopTimes = append(stopTimes, []string{tripID, addMinutes(t, 55) + ":00", addMinutes(t, 55) + ":00", "GY", "2"})
+				tripCounter++
+			}
 		}
 	}
-
-	return rows
+	writeCSV(dir, "trips.txt", trips)
+	writeCSV(dir, "stop_times.txt", stopTimes)
 }
 
-func stopTimes(t *Timetable) [][]string {
-	rows := [][]string{}
-
-	for _, s := range t.services {
-		for _, st := range s.ToStopTimes() {
-			rows = append(rows, st)
-		}
-	}
-
-	return rows
-}
-
-type Service struct {
-	RouteID     RouteID
-	StartDate   time.Time
-	EndDate     time.Time
-	StartStopID string
-	EndStopID   string
-
-	Time      string
-	Monday    bool
-	Tuesday   bool
-	Wednesday bool
-	Thursday  bool
-	Friday    bool
-	Saturday  bool
-	Sunday    bool
-}
-
-func bs(b bool) string {
-	if b {
-		return "1"
-	}
-
-	return "0"
-}
-
-func (s Service) ToTrip() []string {
-	// {"route_id,service_id,trip_id"},
-
-	return []string{s.TripID(), string(s.RouteID), s.ID(), "1"}
-}
-
-func (s Service) ToStopTimes() [][]string {
-	// {"trip_id","arrival_time","departure_time","stop_id","stop_sequence", "timepoint"},
-
-	parsed, err := time.Parse("15:04", s.Time)
+func writeCSV(dir string, filename string, records [][]string) {
+	file, err := os.Create(path.Join(dir, filename))
 	if err != nil {
 		panic(err)
 	}
-
-	departure := s.StartDate.Truncate(time.Hour).Add(time.Duration(parsed.Hour())*time.Hour + time.Duration(parsed.Minute())*time.Minute)
-	arrival := departure.Add(time.Minute * 50)
-
-	return [][]string{
-		{s.TripID(), departure.Format("15:04:05"), departure.Format("15:04:05"), s.StartStopID, "1", "1"},
-		{s.TripID(), arrival.Format("15:04:05"), arrival.Format("15:04:05"), s.EndStopID, "2", "1"},
+	defer file.Close()
+	writer := csv.NewWriter(file)
+	defer writer.Flush()
+	for _, record := range records {
+		writer.Write(record)
 	}
 }
 
-func (s Service) ToService() []string {
-
-	// {"service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "start_date", "end_date"},
-
-	return []string{s.ID(), bs(s.Monday), bs(s.Tuesday), bs(s.Wednesday), bs(s.Thursday), bs(s.Friday), bs(s.Saturday), bs(s.Sunday), s.StartDate.Format(DateFormat), s.EndDate.Format(DateFormat)}
-}
-
-func (s Service) ID() string {
-	b, _ := json.Marshal(s)
-
-	h := sha1.New()
-	h.Write(b)
-
-	return "svc_" + fmt.Sprintf("%x", h.Sum(nil))[:12]
-}
-
-func (s Service) TripID() string {
-	b, _ := json.Marshal(s)
-
-	h := sha1.New()
-	h.Write(b)
-
-	return "trip_" + fmt.Sprintf("%x", h.Sum(nil))[:12]
-}
-
-type Timetable struct {
-	RouteID    RouteID
-	StartDate  time.Time
-	EndDate    time.Time
-	Exceptions []time.Time
-
-	services []Service
-}
-
-func (t *Timetable) Add(s Service) {
-	s.RouteID = t.RouteID
-	s.StartDate = t.StartDate
-	s.EndDate = t.EndDate
-
-	if s.RouteID == GYSA {
-		s.StartStopID = "GY"
-		s.EndStopID = "SA"
-	} else {
-		s.StartStopID = "SA"
-		s.EndStopID = "GY"
-	}
-
-	t.services = append(t.services, s)
-}
-
-func (t *Timetable) AddDaily(ti string) {
-	s := Service{
-		RouteID:   t.RouteID,
-		StartDate: t.StartDate,
-		EndDate:   t.EndDate,
-
-		Time:      ti,
-		Monday:    true,
-		Tuesday:   true,
-		Wednesday: true,
-		Thursday:  true,
-		Friday:    true,
-		Saturday:  true,
-		Sunday:    true,
-	}
-
-	if s.RouteID == GYSA {
-		s.StartStopID = "GY"
-		s.EndStopID = "SA"
-	} else {
-		s.StartStopID = "SA"
-		s.EndStopID = "GY"
-	}
-
-	t.services = append(t.services, s)
-}
-
-func generate() ([]byte, error) {
-	var b []byte
-	buf := bytes.NewBuffer(b)
-
-	zw := zip.NewWriter(buf)
-	if err := agency(zw); err != nil {
+func formatDate(date string) string {
+	t, err := time.Parse("2006-01-02", date)
+	if err != nil {
 		panic(err)
 	}
-	if err := stops(zw); err != nil {
-		panic(err)
-	}
-	if err := routes(zw); err != nil {
-		panic(err)
-	}
+	return t.Format("20060102")
+}
 
-	var earliest, latest time.Time
-
-	rtrips := [][]string{
-		{"trip_id", "route_id", "service_id", "bikes_allowed"},
-	}
-	rstopTimes := [][]string{
-		{"trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence", "timepoint"},
-	}
-	rcalendars := [][]string{
-		{"service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "start_date", "end_date"},
-	}
-	rcalendarDates := [][]string{
-		{"service_id", "date", "exception_type"},
-	}
-
-	for idx, t := range Timetables() {
-		fmt.Println(t.StartDate.Format(time.DateOnly), "->", t.EndDate.Format(time.DateOnly))
-		if idx == 0 || t.StartDate.Before(earliest) {
-			earliest = t.StartDate
-		}
-		if t.EndDate.After(latest) {
-			latest = t.EndDate
-		}
-
-		rtrips = append(rtrips, trips(&t)...)
-		rstopTimes = append(rstopTimes, stopTimes(&t)...)
-		rcalendars = append(rcalendars, calendar(&t)...)
-		rcalendarDates = append(rcalendarDates, exceptions(&t)...)
-	}
-
-	writeCSV(zw, "stop_times.txt", rstopTimes)
-	writeCSV(zw, "calendar.txt", rcalendars)
-	writeCSV(zw, "trips.txt", rtrips)
-	writeCSV(zw, "calendar_dates.txt", rcalendarDates)
-
-	if err := feedinfo(zw, earliest, latest, time.Now().Format(time.RFC3339)); err != nil {
-		panic(err)
-	}
-
-	if err := zw.Close(); err != nil {
-		panic(err)
-	}
-
-	return buf.Bytes(), nil
+func addMinutes(hhmm string, mins int) string {
+	t, _ := time.Parse("15:04", hhmm)
+	return t.Add(time.Duration(mins) * time.Minute).Format("15:04")
 }
 
 func main() {
-	buf, err := generate()
-
-	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
+	tmpDir, err := os.MkdirTemp("", "")
 	if err != nil {
 		panic(err)
 	}
 
-	for _, f := range zr.File {
-		r, err := f.Open()
-		defer r.Close()
+	generate(tmpDir)
+
+	var b []byte
+	buf := bytes.NewBuffer(b)
+	zw := zip.NewWriter(buf)
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		panic(err)
+	}
+	for _, entry := range entries {
+		w, err := zw.Create(entry.Name())
 		if err != nil {
 			panic(err)
 		}
 
-		all, err := io.ReadAll(r)
+		b2, err := os.ReadFile(path.Join(tmpDir, entry.Name()))
 		if err != nil {
 			panic(err)
 		}
 
-		os.WriteFile("out/"+f.Name, all, 0644)
+		_, err = w.Write(b2)
+		if err != nil {
+			panic(err)
+		}
+	}
+	err = zw.Flush()
+	if err != nil {
+		panic(err)
+	}
+	err = zw.Close()
+	if err != nil {
+		panic(err)
 	}
 
-	http.HandleFunc("/v1.zip", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Println("GET", r.URL.Path, r.RemoteAddr)
-		w.WriteHeader(http.StatusOK)
-		w.Header().Set("content-type", "application/zip")
-		w.Write(buf)
+	logger := httplog.NewLogger("api", httplog.Options{
+		// JSON:             os.Getenv(),
+		LogLevel:         slog.LevelDebug,
+		Concise:          true,
+		RequestHeaders:   true,
+		MessageFieldName: "message",
+		// TimeFieldFormat: time.RFC850,
+		Tags: map[string]string{
+			"version": "v1.0-81aa4244d9fc8076a",
+			"env":     "dev",
+		},
+		QuietDownRoutes: []string{
+			"/",
+			"/ping",
+		},
+		QuietDownPeriod: 10 * time.Second,
+		// SourceFieldName: "source",
 	})
 
-	log.Fatal(http.ListenAndServe(":8080", nil))
+	// Service
+	r := chi.NewRouter()
+	r.Use(httplog.RequestLogger(logger))
+	r.Use(middleware.Heartbeat("/ping"))
+
+	// r.Use(func(next http.Handler) http.Handler {
+	// 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// 		ctx := r.Context()
+	// 		httplog.LogEntrySetField(ctx, "user", slog.StringValue("user1"))
+	// 		next.ServeHTTP(w, r.WithContext(ctx))
+	// 	})
+	// })
+
+	r.Get("/v1.zip", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Header().Set("content-type", "application/zip")
+		w.Write(buf.Bytes())
+	})
+
+	fmt.Println("listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", r))
 
 }
