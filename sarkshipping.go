@@ -20,8 +20,8 @@ import (
 	"github.com/go-chi/httplog/v2"
 )
 
-//go:embed schedules.json
-var schedules embed.FS
+//go:embed schedules.json version.txt
+var localfs embed.FS
 
 type ScheduleWrapper struct {
 	FeedVersion string     `json:"feedVersion"`
@@ -35,19 +35,27 @@ type Schedule struct {
 	DepartSark     map[string][]string `json:"departSark"`
 }
 
-func generate(tmpDir string) {
+func generate(tmpDir string) string {
 	// Load JSON
-	file, err := schedules.Open("schedules.json")
+	file, err := localfs.Open("schedules.json")
 	if err != nil {
 		panic(err)
 	}
 	defer file.Close()
+
+	// Load JSON
+	versionFile, err := localfs.ReadFile("version.txt")
+	if err != nil {
+		panic(err)
+	}
 
 	var schedules ScheduleWrapper
 	err = json.NewDecoder(file).Decode(&schedules)
 	if err != nil {
 		panic(err)
 	}
+
+	version := fmt.Sprintf("%s+%s", schedules.FeedVersion, string(versionFile))
 
 	futureSchedules := removeExpired(schedules.Schedules)
 
@@ -56,7 +64,9 @@ func generate(tmpDir string) {
 	writeRoutes(tmpDir)
 	writeCalendar(tmpDir, futureSchedules)
 	writeTripsAndStopTimes(tmpDir, futureSchedules)
-	writeFeedInfo(tmpDir, schedules.FeedVersion, futureSchedules)
+	writeFeedInfo(tmpDir, version, futureSchedules)
+
+	return version
 }
 
 func removeExpired(schedules []Schedule) []Schedule {
@@ -203,7 +213,7 @@ func main() {
 		panic(err)
 	}
 
-	generate(tmpDir)
+	version := generate(tmpDir)
 
 	var b []byte
 	buf := bytes.NewBuffer(b)
@@ -270,8 +280,15 @@ func main() {
 	// })
 
 	r.Get("/v1.zip", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
+		etag := fmt.Sprintf(`"%s"`, version)
+		if r.Header.Get("if-none-match") == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+
 		w.Header().Set("content-type", "application/zip")
+		w.Header().Set("etag", etag)
+		w.WriteHeader(http.StatusOK)
 		w.Write(buf.Bytes())
 	})
 
