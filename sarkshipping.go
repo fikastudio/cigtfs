@@ -94,14 +94,14 @@ func writeFeedInfo(dir string, feedVersion string, schedules []Schedule) {
 
 	writeCSV(dir, "feed_info.txt", [][]string{
 		{"feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_start_date", "feed_end_date", "feed_version", "feed_contact_email"},
-		{"Byron Williams", "https://www.112percent.com", "en", startDate.Format("20060102"), endDate.Format("20060102"), feedVersion, "byron@112percent.com"},
+		{"Byron Williams", "https://fika.studio", "en", startDate.Format("20060102"), endDate.Format("20060102"), feedVersion, "byron@fika.studio"},
 	})
 }
 
 func writeAgency(dir string) {
 	writeCSV(dir, "agency.txt", [][]string{
 		{"agency_id", "agency_name", "agency_url", "agency_timezone", "agency_phone", "agency_lang"},
-		{"SarkShipping", "SarkShipping", "https://www.sarkshipping.gg", "Europe/London", "+441481724059", "en"},
+		{"SarkShipping", "Sark Shipping", "https://www.sarkshipping.gg", "Europe/London", "+441481724059", "en"},
 	})
 }
 
