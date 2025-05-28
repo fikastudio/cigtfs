@@ -24,7 +24,7 @@ import (
 var localfs embed.FS
 
 type ScheduleWrapper struct {
-	FeedVersion string     `json:"feedVersion"`
+	FeedVersion time.Time  `json:"feedVersion"`
 	Schedules   []Schedule `json:"schedules"`
 }
 
@@ -35,7 +35,7 @@ type Schedule struct {
 	DepartSark     map[string][]string `json:"departSark"`
 }
 
-func generate(tmpDir string) string {
+func generate(tmpDir string) (string, time.Time) {
 	// Load JSON
 	file, err := localfs.Open("schedules.json")
 	if err != nil {
@@ -55,7 +55,7 @@ func generate(tmpDir string) string {
 		panic(err)
 	}
 
-	version := fmt.Sprintf("%s+%s", schedules.FeedVersion, string(versionFile))
+	version := fmt.Sprintf("%s+%s", schedules.FeedVersion.Format(time.RFC3339), string(versionFile))
 
 	futureSchedules := removeExpired(schedules.Schedules)
 
@@ -66,7 +66,7 @@ func generate(tmpDir string) string {
 	writeTripsAndStopTimes(tmpDir, futureSchedules)
 	writeFeedInfo(tmpDir, version, futureSchedules)
 
-	return version
+	return version, schedules.FeedVersion
 }
 
 func removeExpired(schedules []Schedule) []Schedule {
@@ -213,7 +213,7 @@ func main() {
 		panic(err)
 	}
 
-	version := generate(tmpDir)
+	version, lastMod := generate(tmpDir)
 
 	var b []byte
 	buf := bytes.NewBuffer(b)
@@ -286,8 +286,19 @@ func main() {
 			return
 		}
 
+		if r.Header.Get("if-modified-since") != "" {
+			isModSince, err := time.Parse(http.TimeFormat, r.Header.Get("if-modified-since"))
+			if err == nil {
+				if isModSince.Equal(lastMod) || lastMod.Before(isModSince) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+			}
+		}
+
 		w.Header().Set("content-type", "application/zip")
 		w.Header().Set("etag", etag)
+		w.Header().Set("last-modified", lastMod.Format(http.TimeFormat))
 		w.WriteHeader(http.StatusOK)
 		w.Write(buf.Bytes())
 	})
