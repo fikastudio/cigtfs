@@ -5,22 +5,25 @@ import (
 	"bytes"
 	"embed"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/httplog/v2"
+	"github.com/hashicorp/go-retryablehttp"
 )
 
-//go:embed schedules.json version.txt
+//go:embed version.txt
 var localfs embed.FS
 
 type ScheduleWrapper struct {
@@ -29,35 +32,28 @@ type ScheduleWrapper struct {
 }
 
 type Schedule struct {
-	StartDate      string              `json:"startDate"`
-	EndDate        string              `json:"endDate"`
-	DepartGuernsey map[string][]string `json:"departGuernsey"`
-	DepartSark     map[string][]string `json:"departSark"`
+	StartDate      string                `json:"startDate"`
+	EndDate        string                `json:"endDate"`
+	DepartGuernsey map[string][]stopTime `json:"departGuernsey"`
+	DepartSark     map[string][]stopTime `json:"departSark"`
 }
 
-func generate(tmpDir string) (string, time.Time) {
-	// Load JSON
-	file, err := localfs.Open("schedules.json")
-	if err != nil {
-		panic(err)
-	}
-	defer file.Close()
+type stopTime struct {
+	stopTime  string
+	serviceID string
+}
 
+func generate(tmpDir string, generatedAt time.Time, schedules []Schedule) (string, time.Time) {
 	// Load JSON
 	versionFile, err := localfs.ReadFile("version.txt")
 	if err != nil {
 		panic(err)
 	}
+	feedVersion := strings.TrimSpace(string(versionFile))
 
-	var schedules ScheduleWrapper
-	err = json.NewDecoder(file).Decode(&schedules)
-	if err != nil {
-		panic(err)
-	}
+	version := fmt.Sprintf("%s+%s", generatedAt.Format(time.RFC3339), feedVersion)
 
-	version := fmt.Sprintf("%s+%s", schedules.FeedVersion.Format(time.RFC3339), string(versionFile))
-
-	futureSchedules := removeExpired(schedules.Schedules)
+	futureSchedules := removeExpired(schedules)
 
 	writeAgency(tmpDir)
 	writeStops(tmpDir)
@@ -66,7 +62,7 @@ func generate(tmpDir string) (string, time.Time) {
 	writeTripsAndStopTimes(tmpDir, futureSchedules)
 	writeFeedInfo(tmpDir, version, futureSchedules)
 
-	return version, schedules.FeedVersion
+	return version, generatedAt
 }
 
 func removeExpired(schedules []Schedule) []Schedule {
@@ -117,9 +113,9 @@ func writeAgency(dir string) {
 
 func writeStops(dir string) {
 	writeCSV(dir, "stops.txt", [][]string{
-		{"stop_id", "level_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station"},
-		{"GY", "", "St. Peter Port", "49.457736583848146", "-2.5307092586006457", "0", ""},
-		{"SA", "", "Maseline Harbour", "49.4320675", "-2.342715", "0", ""},
+		{"stop_id", "level_id", "stop_name", "stop_lat", "stop_lon", "location_type", "parent_station", "wheelchair_boarding"},
+		{"GY", "", "St. Peter Port", "49.457736583848146", "-2.5307092586006457", "0", "", "2"},
+		{"SA", "", "Maseline Harbour", "49.4320675", "-2.342715", "0", "", "2"},
 	})
 }
 
@@ -147,7 +143,7 @@ func writeCalendar(dir string, schedules []Schedule) {
 
 func writeTripsAndStopTimes(dir string, schedules []Schedule) {
 	trips := [][]string{
-		{"route_id", "service_id", "trip_id", "bikes_allowed"},
+		{"route_id", "service_id", "trip_id", "bikes_allowed", "wheelchair_accessible"},
 	}
 	stopTimes := [][]string{
 		{"trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"},
@@ -160,19 +156,19 @@ func writeTripsAndStopTimes(dir string, schedules []Schedule) {
 		for _, times := range s.DepartGuernsey {
 			for _, t := range times {
 				tripID := "trip" + strconv.Itoa(tripCounter)
-				trips = append(trips, []string{"1", serviceID, tripID, "2"})
-				stopTimes = append(stopTimes, []string{tripID, t + ":00", t + ":00", "GY", "1"})
+				trips = append(trips, []string{"1", serviceID, tripID, "2", "2"})
+				stopTimes = append(stopTimes, []string{tripID, t.stopTime + ":00", t.stopTime + ":00", "GY", "1"})
 				// Assume ~55 minutes crossing time
-				stopTimes = append(stopTimes, []string{tripID, addMinutes(t, 55) + ":00", addMinutes(t, 55) + ":00", "SA", "2"})
+				stopTimes = append(stopTimes, []string{tripID, addMinutes(t.stopTime, 55) + ":00", addMinutes(t.stopTime, 55) + ":00", "SA", "2"})
 				tripCounter++
 			}
 		}
 		for _, times := range s.DepartSark {
 			for _, t := range times {
 				tripID := "trip" + strconv.Itoa(tripCounter)
-				trips = append(trips, []string{"1", serviceID, tripID, "2"})
-				stopTimes = append(stopTimes, []string{tripID, t + ":00", t + ":00", "SA", "1"})
-				stopTimes = append(stopTimes, []string{tripID, addMinutes(t, 55) + ":00", addMinutes(t, 55) + ":00", "GY", "2"})
+				trips = append(trips, []string{"1", serviceID, tripID, "2", "2"})
+				stopTimes = append(stopTimes, []string{tripID, t.stopTime + ":00", t.stopTime + ":00", "SA", "1"})
+				stopTimes = append(stopTimes, []string{tripID, addMinutes(t.stopTime, 55) + ":00", addMinutes(t.stopTime, 55) + ":00", "GY", "2"})
 				tripCounter++
 			}
 		}
@@ -207,13 +203,157 @@ func addMinutes(hhmm string, mins int) string {
 	return t.Add(time.Duration(mins) * time.Minute).Format("15:04")
 }
 
+func parseTimetable(r io.Reader, startDate, endDate string) ([]Schedule, error) {
+	doc, err := goquery.NewDocumentFromReader(r)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create one schedule object (for Early Autumn)
+	schedule := Schedule{
+		StartDate:      startDate, // hardcoded from page context
+		EndDate:        endDate,
+		DepartGuernsey: make(map[string][]stopTime),
+		DepartSark:     make(map[string][]stopTime),
+	}
+
+	var currentTimetable string
+
+	// Find timetable rows: assumes HTML has two main tables (Guernsey / Sark)
+	doc.Find("table").Each(func(i int, table *goquery.Selection) {
+		firstRow := table.Find("tr").First()
+		firstRowCells := firstRow.Find("th")
+
+		table.Find("tr").Each(func(j int, row *goquery.Selection) {
+			cells := row.Find("td")
+			if cells.Length() == 0 {
+				return
+			}
+
+			if j == 0 {
+				return
+			}
+
+			firstCellVal := strings.TrimSpace(cells.First().Text())
+			if firstCellVal != "" {
+				currentTimetable = firstCellVal
+			}
+
+			cells.Each(func(k int, cell *goquery.Selection) {
+				if k == 0 {
+					return
+				}
+
+				day := strings.TrimSpace(firstRowCells.Eq(k).Text())
+				text := strings.TrimSpace(cell.Text())
+
+				if text == "" {
+					return
+				}
+
+				serviceID := "SS1"
+				if strings.Contains(text, "*") {
+					serviceID = "SS2"
+					text = strings.Replace(text, "*", "", 1)
+				}
+
+				st := stopTime{stopTime: text, serviceID: serviceID}
+
+				if currentTimetable == "Guernsey" {
+					times := schedule.DepartGuernsey[day]
+					times = append(times, st)
+					schedule.DepartGuernsey[day] = times
+				} else {
+					times := schedule.DepartSark[day]
+					times = append(times, st)
+					schedule.DepartSark[day] = times
+				}
+			})
+
+		})
+	})
+
+	return []Schedule{schedule}, nil
+}
+
+type pages struct {
+	url       string
+	startDate time.Time
+	endDate   time.Time
+}
+
+func process() ([]Schedule, error) {
+	gsy, err := time.LoadLocation("Europe/Guernsey")
+	if err != nil {
+		return nil, err
+	}
+
+	pgs := []pages{
+		{
+			url:       "https://www.sarkshipping.gg/timetables/high-season",
+			startDate: time.Date(2025, time.July, 14, 0, 0, 0, 0, gsy),
+			endDate:   time.Date(2025, time.September, 7, 0, 0, 0, 0, gsy),
+		},
+		{
+			url:       "https://www.sarkshipping.gg/timetables/early-autumn",
+			startDate: time.Date(2025, time.September, 8, 0, 0, 0, 0, gsy),
+			endDate:   time.Date(2025, time.September, 28, 0, 0, 0, 0, gsy),
+		},
+		{
+			url:       "https://www.sarkshipping.gg/timetables/autumn-2025",
+			startDate: time.Date(2025, time.September, 29, 0, 0, 0, 0, gsy),
+			endDate:   time.Date(2025, time.October, 25, 0, 0, 0, 0, gsy),
+		},
+		{
+			url:       "https://www.sarkshipping.gg/timetables/late-autumn-2025",
+			startDate: time.Date(2025, time.October, 8, 0, 0, 0, 0, gsy),
+			endDate:   time.Date(2025, time.November, 2, 0, 0, 0, 0, gsy),
+		},
+	}
+
+	var schedules []Schedule
+	for _, p := range pgs {
+		if time.Now().After(p.endDate) {
+			fmt.Println("skipping", p.url, "expired")
+		}
+
+		resp, err := retryablehttp.Get(p.url)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			fmt.Println(p.url, resp.Status)
+			continue
+		}
+
+		timetable, err := parseTimetable(resp.Body, p.startDate.Format("2006-01-02"), p.endDate.Format("2006-01-02"))
+		resp.Body.Close()
+
+		if err != nil {
+			return nil, err
+		}
+
+		fmt.Println(p.url, "found schedules", len(timetable))
+
+		schedules = append(schedules, timetable...)
+	}
+
+	return schedules, nil
+}
+
 func main() {
+	schedules, err := process()
+	if err != nil {
+		panic(err)
+	}
+
 	tmpDir, err := os.MkdirTemp("", "")
 	if err != nil {
 		panic(err)
 	}
 
-	version, lastMod := generate(tmpDir)
+	version, lastMod := generate(tmpDir, time.Now().UTC(), schedules)
 
 	var b []byte
 	buf := bytes.NewBuffer(b)

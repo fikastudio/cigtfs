@@ -35,6 +35,8 @@ ENV BUGSNAG_NOTIFY_RELEASE_STAGES="staging,live"
 
 # RUN apt-get update && apt-get install -y ca-certificates tzdata curl
 
+RUN apk add -U tzdata
+
 COPY --from=builder /usr/local/bin/api /usr/local/bin/api
 COPY --from=panic /go/bin/panic-monitor /usr/local/bin/
 
