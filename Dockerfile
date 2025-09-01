@@ -25,7 +25,7 @@ RUN go build -ldflags "-s -w" \
         .
 RUN upx /usr/local/bin/api
 
-FROM alpine:3.21
+FROM alpine:3.22
 
 ARG VERSION
 
