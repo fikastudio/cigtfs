@@ -1,9 +1,9 @@
-FROM golang:1.24-alpine3.21 AS panic
+FROM golang:1.25-alpine3.21 AS panic
 ARG GOPROXY=https://proxy.golang.org,direct
 RUN export GOPROXY=${GOPROXY}
 RUN go install github.com/bugsnag/panic-monitor@latest
 
-FROM golang:1.24-alpine3.21 AS builder
+FROM golang:1.25-alpine3.21 AS builder
 ARG GOPROXY=https://proxy.golang.org,direct
 RUN export GOPROXY=${GOPROXY}
 
