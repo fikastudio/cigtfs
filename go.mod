@@ -6,7 +6,7 @@ require github.com/go-chi/httplog/v2 v2.1.1
 
 require (
 	github.com/PuerkitoBio/goquery v1.10.3
-	github.com/go-chi/chi/v5 v5.0.10
+	github.com/go-chi/chi/v5 v5.2.5
 	github.com/hashicorp/go-retryablehttp v0.7.8
 )
 
